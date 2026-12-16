@@ -5,7 +5,7 @@ import threading
 import cv2
 import numpy as np
 
-from .post import clean_ocr_lines, han_ratio
+from .post import _HAN, clean_ocr_lines, han_ratio
 
 Box = tuple[int, int, int, int]
 
@@ -99,32 +99,43 @@ class OcrEngine:
 
     def _read_crop(self, rgb_crop: np.ndarray) -> tuple[str, float, str]:
         gray = cv2.cvtColor(rgb_crop, cv2.COLOR_RGB2GRAY)
-        variants = [gray]
+        variants: list[tuple[str, np.ndarray, np.ndarray]] = [("gray", gray, rgb_crop)]
         binary = _binarize(gray)
         if binary is not None:
-            variants.append(binary)
+            variants.append(("binary", binary, binary))
 
+        is_zh = set(self.langs) == {"zh"}
+        fallback_floor = 0.68 if is_zh else 0.05
+        done_floor = 0.76 if is_zh else 0.50
         best_score = -1.0
         best: tuple[str, float, str] = ("", 0.0, "")
-        for variant in variants:
-            for key, reader in self.readers.items():
-                text, conf = self._read_with_recognizer(reader, variant)
-                if not text.strip() or conf < 0.05:
-                    fallback, fallback_conf = self._read_fallback(reader, variant)
-                    if fallback_conf > conf:
-                        text, conf = fallback, fallback_conf
-                text = "\n".join(clean_ocr_lines(text, chinese_only=set(self.langs) == {"zh"}))
-                if not text:
-                    continue
-                # Reader zh (ch_sim+en) đọc chữ Latin không dấu khá tự tin, dễ thắng
-                # reader vi và làm mất dấu tiếng Việt: trừ điểm khi output "zh"
-                # gần như không có chữ Hán.
-                score = conf * 0.8 if key == "zh" and han_ratio(text) < 0.2 else conf
-                if score > best_score:
-                    best_score = score
-                    best = (text, conf, key)
-            if best_score >= 0.5:
-                break
+
+        def eval_variants(items: list[tuple[str, np.ndarray, np.ndarray]]) -> None:
+            nonlocal best_score, best
+            for _tag, rec_img, rt_img in items:
+                for key, reader in self.readers.items():
+                    text, conf = self._read_with_recognizer(reader, rec_img)
+                    if not text.strip() or conf < fallback_floor:
+                        fallback, fallback_conf = self._read_fallback(reader, rt_img)
+                        if fallback.strip() and (not text.strip() or fallback_conf > conf):
+                            text, conf = fallback, fallback_conf
+                    text = "\n".join(clean_ocr_lines(text, chinese_only=is_zh))
+                    if not text:
+                        continue
+                    score = conf * 0.8 if key == "zh" and han_ratio(text) < 0.2 else conf
+                    if is_zh and len(_HAN.findall(text)) <= 1 and conf < 0.88:
+                        score *= 0.78
+                    if score > best_score:
+                        best_score = score
+                        best = (text, conf, key)
+                if best_score >= done_floor:
+                    return
+
+        eval_variants(variants)
+        if is_zh and best_score < done_floor:
+            outline_items = _soft_outline_variants(rgb_crop)
+            if outline_items:
+                eval_variants(outline_items)
         return best
 
     def _read_segments(self, rgb_crop: np.ndarray, segments: list[tuple[int, int]]) -> tuple[str, float]:
@@ -185,6 +196,24 @@ class OcrEngine:
         return whole
 
 
+def _soft_outline_variants(rgb_crop: np.ndarray) -> list[tuple[str, np.ndarray, np.ndarray]]:
+    if rgb_crop.ndim < 3 or rgb_crop.shape[2] < 3 or rgb_crop.size == 0:
+        return []
+    gray = cv2.cvtColor(rgb_crop, cv2.COLOR_RGB2GRAY).astype(np.float32)
+    hsv = cv2.cvtColor(rgb_crop, cv2.COLOR_RGB2HSV)
+    s = hsv[:, :, 1].astype(np.float32)
+    dark = (gray <= 85).astype(np.uint8)
+    halo = cv2.dilate(dark, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))).astype(np.float32)
+    halo_soft = cv2.GaussianBlur(halo, (5, 5), 1.0)
+    bright_score = np.clip((gray - 165.0) / 55.0, 0.0, 1.0) * np.clip(1.0 - (s - 40.0) / 80.0, 0.0, 1.0)
+    weight = np.clip(halo_soft * 1.15, 0.0, 1.0)
+    fg = np.clip(bright_score * weight * 255.0, 0, 255).astype(np.uint8)
+    if int(np.count_nonzero(fg > 48)) < 12:
+        return []
+    inv = 255 - fg
+    return [("outline_fg", fg, fg), ("outline_inv", inv, inv)]
+
+
 def _binarize(gray: np.ndarray) -> np.ndarray | None:
     fg = float(np.percentile(gray, 99))
     bg = float(np.percentile(gray, 20))
@@ -240,7 +269,7 @@ def _ink_segments(rgb_crop: np.ndarray, min_gap: int = 3, min_h: int = 8, tol: i
 def prepare_line(rgb: np.ndarray, box: Box) -> np.ndarray:
     h, w = rgb.shape[:2]
     x1, y1, x2, y2 = box
-    pad_x = max(3, int((y2 - y1) * 0.35))
+    pad_x = max(6, int((y2 - y1) * 0.55))
     pad_y = max(2, int((y2 - y1) * 0.18))
     x1 = max(0, x1 - pad_x)
     x2 = min(w, x2 + pad_x)

@@ -5,6 +5,7 @@ import json
 import mimetypes
 import math
 import os
+import re
 import shutil
 import tempfile
 import logging
@@ -142,9 +143,34 @@ class _UploadLimitMiddleware:
             _upload_lock.release()
 
 
+class _NoCacheUiMiddleware:
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        path = scope.get("path") or ""
+        if scope.get("type") != "http" or (path != "/" and not path.startswith("/static/")):
+            return await self.app(scope, receive, send)
+
+        async def send_wrapper(message):
+            if message["type"] == "http.response.start":
+                headers = [
+                    (k, v) for (k, v) in (message.get("headers") or [])
+                    if k.lower() not in {b"cache-control", b"pragma"}
+                ]
+                headers.append((b"cache-control", b"no-store, no-cache, must-revalidate"))
+                headers.append((b"pragma", b"no-cache"))
+                message = {**message, "headers": headers}
+            await send(message)
+
+        return await self.app(scope, receive, send_wrapper)
+
+
+app.add_middleware(_NoCacheUiMiddleware)
 app.add_middleware(_UploadLimitMiddleware)
 
 _gpu_cache: dict | None = None
+_gpu_lock = threading.Lock()
 GEMINI_STATUS_TTL = 900.0
 _gemini_status_lock = threading.Lock()
 _gemini_status_cache: dict | None = None
@@ -154,18 +180,21 @@ def gpu_info() -> dict:
     global _gpu_cache
     if _gpu_cache is not None:
         return _gpu_cache
-    info = {"available": False, "name": "", "torch": ""}
-    try:
-        import torch
+    with _gpu_lock:
+        if _gpu_cache is not None:
+            return _gpu_cache
+        info = {"available": False, "name": "", "torch": ""}
+        try:
+            import torch
 
-        info["torch"] = torch.__version__
-        if torch.cuda.is_available():
-            info["available"] = True
-            info["name"] = torch.cuda.get_device_name(0)
-    except Exception as exc:  # pragma: no cover
-        info["error"] = str(exc)
-    _gpu_cache = info
-    return info
+            info["torch"] = torch.__version__
+            if torch.cuda.is_available():
+                info["available"] = True
+                info["name"] = torch.cuda.get_device_name(0)
+        except Exception as exc:  # pragma: no cover
+            info["error"] = str(exc)
+        _gpu_cache = info
+        return info
 
 
 def _build_gemini_status(keys: list[str], probed: bool) -> dict:
@@ -227,6 +256,7 @@ class StartBody(BaseModel):
     min_duration: FiniteFloat = 0.25
     translate_to: str = ""
     dub: bool = False
+    dub_audio_mode: str = "clean"
 
 
 def _parse_rois(raw) -> list[tuple[float, float, float, float]]:
@@ -261,6 +291,7 @@ class CueBody(BaseModel):
     trans: str = ""
     region: int | None = None
     id: str | None = None
+    box: list[FiniteFloat] | None = None
 
 
 class CuesBody(BaseModel):
@@ -298,6 +329,7 @@ class HandoffBody(BaseModel):
     original_volume_db: FiniteFloat | None = None
     dubbing_volume_db: FiniteFloat | None = None
     blur_radius: int = Field(default=16, ge=2, le=32)
+    audio_filter_mode: str | None = None
 
 
 def _get_job(job_id: str) -> Job:
@@ -313,15 +345,22 @@ def index():
 
 
 @app.get("/api/health")
-def health():
+def health(request: Request):
     import shutil
 
-    return {
+    payload = {
         "ok": True,
         "ffmpeg": bool(shutil.which("ffmpeg")),
         "ffprobe": bool(shutil.which("ffprobe")),
         "gpu": gpu_info(),
     }
+    origin = request.headers.get("origin", "")
+    if re.fullmatch(r"https?://(127\.0\.0\.1|localhost)(:\d+)?", origin):
+        return JSONResponse(
+            payload,
+            headers={"Access-Control-Allow-Origin": origin, "Vary": "Origin"},
+        )
+    return payload
 
 
 @app.get("/api/settings")
@@ -351,6 +390,27 @@ def tool_v1_status():
     except handoff.HandoffError as exc:
         return {"ok": False, "base_url": base, "dashboard_url": base + "/" if base else None,
                 "detail": str(exc)}
+
+
+@app.get("/api/tool-v1/options")
+def tool_v1_options():
+    """Fetch Tool V1 voice catalog & audio defaults without altering /api/tool-v1/status shape."""
+    base = None
+    try:
+        base = handoff.resolve_url(load_settings().get("tool_v1_url"))
+        remote = handoff.connection(base)
+        return {
+            "ok": True,
+            "base_url": base,
+            "dashboard_url": base + "/",
+            "output_dir": remote.get("output_dir") or "",
+            "voice": remote.get("voice") or {},
+            "voices": remote.get("voices") or [],
+            "audio_settings": remote.get("audio_settings") or {},
+            "defaults": remote.get("defaults") or {},
+        }
+    except handoff.HandoffError as exc:
+        return {"ok": False, "base_url": base, "detail": str(exc)}
 
 
 @app.get("/api/gemini/status")
@@ -671,6 +731,10 @@ def start_job(job_id: str, body: StartBody):
     dub_voice_label = str(settings_data.get("dub_voice_label") or DEFAULT_VOICE_LABEL)
     dub_output_dir = str(settings_data.get("dub_output_dir") or DEFAULT_OUTPUT_DIR)
 
+    dub_audio_mode = str(body.dub_audio_mode or "clean").strip().lower()
+    if dub_audio_mode not in {"clean", "mute", "duck"}:
+        dub_audio_mode = "clean"
+
     params = RunParams(
         rois=tuple(rois),
         sample_fps=min(max(float(body.sample_fps), 1.0), 12.0),
@@ -684,6 +748,7 @@ def start_job(job_id: str, body: StartBody):
         dub_voice=dub_voice,
         dub_voice_label=dub_voice_label,
         dub_output_dir=dub_output_dir,
+        dub_audio_mode=dub_audio_mode,
         source_name=job.filename,
     )
 
@@ -812,14 +877,18 @@ def update_cues(job_id: str, body: CuesBody):
             while cue_id in seen_ids:
                 cue_id = uuid.uuid4().hex
         seen_ids.add(cue_id)
-        cues.append({
+        item = {
             "id": cue_id,
             "start": round(start, 3),
             "end": round(end, 3),
             "text": text,
             "trans": cue.trans.strip(),
             "region": cue.region,
-        })
+        }
+        norm_box = handoff._coerce_box(cue.box)
+        if norm_box is not None:
+            item["box"] = norm_box
+        cues.append(item)
     with _cue_write_lock:
         if job.status == "running" or job.run_lock.locked():
             raise HTTPException(status_code=409, detail="Job đang chạy, chưa thể sửa")
@@ -957,12 +1026,19 @@ def send_handoff(job_id: str, body: HandoffBody):
             payload = handoff.build_payload(job, target)
         except handoff.HandoffError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        audio_filter_mode = None
+        if body.audio_filter_mode is not None:
+            candidate_mode = str(body.audio_filter_mode).strip().lower()
+            if candidate_mode not in {"auto", "roformer", "demucs", "mute", "duck", "bypass"}:
+                raise HTTPException(status_code=400, detail="Chế độ lọc âm thanh không hợp lệ.")
+            audio_filter_mode = candidate_mode
         intent = {
             "attempt_id": uuid.uuid4().hex, "status": "queued", "progress": 0,
             "stage": "Đang gửi sang Tool V1...", "base_url": base, "remote_job_id": None,
             "target_lang": payload["target_lang"], "sent_at": round(time.time(), 1),
             "error": "", "result": None,
             "sub_cover_style": "localized_blur", "blur_radius": body.blur_radius,
+            "audio_filter_mode": audio_filter_mode or "auto",
         }
         _handoff_busy.add(job_id)
         try:
@@ -974,6 +1050,7 @@ def send_handoff(job_id: str, body: HandoffBody):
         result = handoff.import_and_render(base, payload, {
             "voice_id": body.voice_id, "original_volume_db": body.original_volume_db,
             "dubbing_volume_db": body.dubbing_volume_db,
+            "audio_filter_mode": audio_filter_mode,
             "sub_cover_style": "localized_blur", "sub_blur_radius": body.blur_radius,
             "sub_blur_padding_x": 0.015, "sub_blur_padding_y": 0.008,
         })
@@ -981,10 +1058,13 @@ def send_handoff(job_id: str, body: HandoffBody):
         started = result.get("render") or {}
         if not started.get("job_id"):
             raise handoff.HandoffError("Tool V1 không trả mã render")
+        stem = imported.get("stem")
+        studio_url = imported.get("studio_url") or (f"/quy-trinh?stem={stem}" if stem else "")
         record = {
             **intent, "stage": "Đã gửi sang Tool V1, đang chờ render...",
             "base_url": result.get("base_url") or base, "remote_job_id": started["job_id"],
-            "stem": imported.get("stem"), "job_dir": imported.get("job_dir"),
+            "stem": stem, "job_dir": imported.get("job_dir"),
+            **({"studio_url": studio_url} if studio_url else {}),
             "video_link": imported.get("video_link"), "cue_count": imported.get("cue_count"),
             "translated_count": imported.get("translated_count"),
             **({"queue_position": started["queue_position"]}
@@ -1015,6 +1095,66 @@ def send_handoff(job_id: str, body: HandoffBody):
             _handoff_busy.discard(job_id)
 
 
+@app.post("/api/jobs/{job_id}/handoff/studio")
+def send_handoff_to_studio(job_id: str, body: HandoffBody):
+    """Chỉ import phụ đề + video vào Studio Tool V1 (/quy-trinh) để người dùng tự chỉnh trước khi render."""
+    job = _get_job(job_id)
+    try:
+        base = handoff.resolve_url(body.tool_v1_url or load_settings().get("tool_v1_url"))
+    except handoff.HandoffError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    with _cue_write_lock, _handoff_lock:
+        if job.status == "running" or job.run_lock.locked():
+            raise HTTPException(status_code=409, detail="Job đang chạy, hãy chờ xong rồi gửi sang Studio Tool V1")
+        if not job.cues:
+            raise HTTPException(status_code=400, detail="Job chưa có phụ đề để gửi")
+        previous = _handoff_record(job)
+        if job_id in _handoff_busy or str(previous.get("status") or "") in _HANDOFF_ACTIVE:
+            raise HTTPException(status_code=409, detail="Đang có lần gửi/render chưa kết thúc. Kiểm tra Tool V1 trước khi gửi lại.")
+        target = ((body.target_lang or "").strip().lower()
+                  or str((job.params or {}).get("translate_to") or "vi"))
+        try:
+            payload = handoff.build_payload(job, target)
+        except handoff.HandoffError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        _handoff_busy.add(job_id)
+    try:
+        result = handoff.import_only(base, payload)
+        imported = result.get("imported") or {}
+        stem = imported.get("stem")
+        if not stem:
+            raise handoff.HandoffError("Tool V1 không trả mã stem Studio")
+        studio_url = imported.get("studio_url") or f"/quy-trinh?stem={stem}"
+        record = {
+            "attempt_id": uuid.uuid4().hex,
+            "status": "imported",
+            "progress": 0,
+            "stage": "Đã gửi vào Studio Tool V1 — sẵn sàng chỉnh sửa",
+            "base_url": result.get("base_url") or base,
+            "remote_job_id": None,
+            "stem": stem,
+            "job_dir": imported.get("job_dir"),
+            "studio_url": studio_url,
+            "video_link": imported.get("video_link"),
+            "target_lang": payload["target_lang"],
+            "sent_at": round(time.time(), 1),
+            "cue_count": imported.get("cue_count"),
+            "translated_count": imported.get("translated_count"),
+            "error": "",
+            "unreachable": "",
+            "result": None,
+        }
+        with _cue_write_lock, _handoff_lock:
+            _save_handoff(job, record)
+        return {"ok": True, "handoff": record, "studio_url": base + studio_url}
+    except handoff.HandoffError as exc:
+        status_code = 429 if isinstance(exc, handoff.HandoffQueueFull) else 502
+        raise HTTPException(status_code=status_code, detail=str(exc)) from exc
+    finally:
+        with _handoff_lock:
+            _handoff_busy.discard(job_id)
+
+
 @app.get("/api/jobs/{job_id}/handoff")
 def get_handoff(job_id: str):
     job = _get_job(job_id)
@@ -1033,7 +1173,7 @@ def get_handoff(job_id: str):
                 _handoff_recovery.pop(key, None)
             elif record:
                 view = dict(record)
-                if job_id not in _handoff_busy:
+                if str(record.get("status") or "") in _HANDOFF_ACTIVE and job_id not in _handoff_busy:
                     view["stage"] = "Chưa xác định kết quả gửi. Kiểm tra Tool V1 trước khi gửi lại."
                 return {"ok": True, "handoff": view}
             else:
@@ -1045,16 +1185,36 @@ def get_handoff(job_id: str):
             current = _handoff_record(job)
             if _handoff_version(current) != _handoff_version(record) or current != record:
                 return {"ok": True, "handoff": current or None}
+            if getattr(exc, "http_status", None) == 404 and str(current.get("status") or "") in _HANDOFF_ACTIVE:
+                updated = {
+                    **current,
+                    "status": "error",
+                    "stage": "Tool V1 không còn giữ phiên render (404) — đã mở khóa để gửi lại",
+                    "error": str(exc),
+                    "unreachable": str(exc),
+                }
+                updated.pop("queue_position", None)
+                _save_handoff(job, updated)
+                return {"ok": True, "handoff": updated}
             return {"ok": True, "handoff": {**current, "unreachable": str(exc)}}
     with _cue_write_lock, _handoff_lock:
         current = _handoff_record(job)
         if _handoff_version(current) != _handoff_version(record) or current != record:
             return {"ok": True, "handoff": current or None}
+        remote_result = remote.get("result")
         updated = {
             **current, "status": str(remote.get("status") or current.get("status") or "queued"),
             "progress": int(remote.get("progress") or 0), "stage": str(remote.get("stage") or ""),
-            "error": str(remote.get("error") or ""), "result": remote.get("result"), "unreachable": "",
+            "error": str(remote.get("error") or ""), "result": remote_result, "unreachable": "",
         }
+        if not updated.get("studio_url"):
+            remote_stem = (remote_result or {}).get("stem") if isinstance(remote_result, dict) else None
+            stem = updated.get("stem") or remote_stem
+            studio_url = (remote_result or {}).get("studio_url") if isinstance(remote_result, dict) else None
+            if studio_url:
+                updated["studio_url"] = studio_url
+            elif stem:
+                updated["studio_url"] = f"/quy-trinh?stem={stem}"
         position = remote.get("queue_position")
         if updated["status"] == "queued" and type(position) is int and position > 0:
             updated["queue_position"] = position
@@ -1075,6 +1235,21 @@ def cancel_handoff(job_id: str):
     try:
         response = handoff.cancel(record.get("base_url"), record["remote_job_id"])
     except handoff.HandoffError as exc:
+        if getattr(exc, "http_status", None) == 404:
+            with _cue_write_lock, _handoff_lock:
+                current = _handoff_record(job)
+                if _handoff_version(current) != _handoff_version(record):
+                    return {"ok": True, "handoff": current or None}
+                if str(current.get("status")) in _HANDOFF_ACTIVE:
+                    current = {
+                        **current,
+                        "status": "cancelled",
+                        "stage": "Tool V1 không còn giữ phiên render này (404) — đã mở khóa.",
+                        "error": str(exc),
+                    }
+                    current.pop("queue_position", None)
+                    _save_handoff(job, current)
+                return {"ok": True, "handoff": current}
         raise HTTPException(status_code=502, detail=str(exc)) from exc
     with _cue_write_lock, _handoff_lock:
         current = _handoff_record(job)

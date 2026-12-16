@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import http.client
 import json
 import re
@@ -163,16 +164,28 @@ def _hard_close(conn: http.client.HTTPConnection) -> None:
         pass
 
 
-def _generate(api_key: str, model: str, prompt: str, timeout: float | None = None, cancel_event=None) -> dict:
+def _generate(
+    api_key: str,
+    model: str,
+    prompt: str,
+    timeout: float | None = None,
+    cancel_event=None,
+    *,
+    parts: list[dict] | None = None,
+    temperature: float | None = None,
+) -> dict:
     if timeout is None:
         timeout = float(MODEL_LIMITS.get(model, {}).get("timeout", 300.0))
+    gen_cfg: dict = {
+        "maxOutputTokens": 8192,
+        "responseMimeType": "application/json",
+        "responseSchema": _SCHEMA,
+    }
+    if temperature is not None:
+        gen_cfg["temperature"] = float(temperature)
     body = {
-        "contents": [{"role": "user", "parts": [{"text": prompt}]}],
-        "generationConfig": {
-            "maxOutputTokens": 8192,
-            "responseMimeType": "application/json",
-            "responseSchema": _SCHEMA,
-        },
+        "contents": [{"role": "user", "parts": parts if parts is not None else [{"text": prompt}]}],
+        "generationConfig": gen_cfg,
     }
     path = f"/v1beta/models/{parse.quote(model, safe='')}:generateContent"
     conn = http.client.HTTPSConnection(API_HOST, timeout=timeout)
@@ -432,6 +445,103 @@ def _chunk_size(batch_size: int, candidates, state) -> int:
     return max(1, min(batch_size, int(MODEL_LIMITS.get(model, {}).get("batch_size", batch_size))))
 
 
+def _normalize_keys(api_key) -> list[str]:
+    if isinstance(api_key, str):
+        return [api_key.strip()] if api_key.strip() else []
+    keys: list[str] = []
+    for key in api_key or ():
+        val = str(key).strip()
+        if val and val not in keys:
+            keys.append(val)
+    return keys
+
+
+def verify_ocr_crops(
+    crop_items: list[tuple[int, bytes, str]],
+    api_key,
+    *,
+    langs: list[str] | None = None,
+    model: str = DEFAULT_MODEL,
+    cancel_event=None,
+) -> dict[int, str]:
+    """Verify and refine extracted hardsub text against cropped video frames via Gemini."""
+    keys = _normalize_keys(api_key)
+    if not keys or not crop_items:
+        return {}
+    lang_hint = ", ".join(langs or ["zh"])
+    candidates = _fallback_order(normalize_model(model))
+    out: dict[int, str] = {}
+    batch_limit = 12
+    for start_idx in range(0, len(crop_items), batch_limit):
+        if cancel_event is not None and cancel_event.is_set():
+            raise Cancelled()
+        chunk = crop_items[start_idx:start_idx + batch_limit]
+        parts: list[dict] = [{
+            "text": (
+                f"Đọc chính xác dòng phụ đề cứng (hardsub, ưu tiên ngôn ngữ: {lang_hint}) "
+                "hiển thị trong từng ảnh cắt bên dưới theo đúng id.\n"
+                "Quy tắc bắt buộc:\n"
+                "- Đọc đầy đủ mọi chữ của phụ đề trong ảnh (kể cả chữ sát mép trái/phải hay nằm trên nền sáng).\n"
+                "- Giữ nguyên ngôn ngữ gốc trong ảnh (chữ Hán giản/phồn thể, tiếng Anh hoặc tiếng Việt có dấu) và dấu câu thật của phụ đề (! ? … ..).\n"
+                "- Nháp OCR gợi ý có thể bị thiếu chữ, sai nét hoặc dính dấu nhiễu: chỉ tin vào hình ảnh thực tế.\n"
+                "- Nếu ảnh CHỈ là nền cảnh/đồ vật/áo quần/ánh sáng mà KHÔNG có phụ đề thật nào, trả về chuỗi rỗng \"\".\n"
+                "- Trả về đúng JSON schema, đủ mọi id."
+            )
+        }]
+        for idx, jpeg_bytes, draft in chunk:
+            parts.append({"text": f"Image id={idx} (nháp OCR: {draft!r}):"})
+            parts.append({
+                "inline_data": {
+                    "mime_type": "image/jpeg",
+                    "data": base64.b64encode(jpeg_bytes).decode("ascii"),
+                }
+            })
+
+        state = {"index": 0, "error": "", "switched_from": []}
+        while state["index"] < len(candidates):
+            cand_model = candidates[state["index"]]
+            key_index = 0
+            attempt = 0
+            delay = 1.5
+            chunk_map: dict[int, str] | None = None
+            while True:
+                try:
+                    payload = _generate(
+                        keys[key_index],
+                        cand_model,
+                        "",
+                        timeout=min(45.0, float(MODEL_LIMITS.get(cand_model, {}).get("timeout", 60.0))),
+                        cancel_event=cancel_event,
+                        parts=parts,
+                        temperature=0.0,
+                    )
+                    chunk_map = _parse_items(_extract_text(payload))
+                    break
+                except Cancelled:
+                    raise
+                except (TranslateQuotaError, TranslateAuthError):
+                    if key_index + 1 < len(keys):
+                        key_index += 1
+                        continue
+                    chunk_map = None
+                    break
+                except TranslateTransientError:
+                    attempt += 1
+                    if attempt >= 2:
+                        chunk_map = None
+                        break
+                    _sleep(delay, cancel_event)
+                    delay *= 2.0
+                except TranslateError:
+                    chunk_map = None
+                    break
+            if chunk_map is not None:
+                out.update(chunk_map)
+                break
+            state["index"] += 1
+    return out
+
+
 def translate_cues(
     cues: list[dict],
     target: str,
@@ -445,14 +555,7 @@ def translate_cues(
     started = time.time()
     if target not in TARGET_LABELS:
         return {"translated": 0, "total": 0, "chars": 0, "seconds": 0.0, "error": f"Ngôn ngữ đích không hỗ trợ: {target}", "untranslated": []}
-    if isinstance(api_key, str):
-        keys = [api_key.strip()] if api_key.strip() else []
-    else:
-        keys = []
-        for key in api_key or ():
-            key = str(key).strip()
-            if key and key not in keys:
-                keys.append(key)
+    keys = _normalize_keys(api_key)
     if not keys:
         return {"translated": 0, "total": 0, "chars": 0, "seconds": 0.0, "error": "Chưa cấu hình Gemini API key.", "untranslated": []}
 

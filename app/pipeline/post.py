@@ -113,6 +113,8 @@ def clean_ocr_lines(text: str, *, chinese_only: bool = False) -> list[str]:
     rows = []
     for raw in str(text).splitlines():
         row = clean_text(raw)
+        if chinese_only and row:
+            row = re.sub(r"^[\s.,:;·•~`|\\/]+(?=" + _HAN.pattern + ")", "", row).strip()
         if row and (not chinese_only or _HAN.search(row)):
             rows.append(row)
     return rows
@@ -133,6 +135,37 @@ def _timestamp_ms(seconds: float) -> int:
     return int(round(seconds * 1000.0))
 
 
+def _coerce_norm_box(raw) -> list[float] | None:
+    if not isinstance(raw, (list, tuple)) or len(raw) != 4:
+        return None
+    try:
+        vals = [float(v) for v in raw]
+    except (TypeError, ValueError):
+        return None
+    if not all(math.isfinite(v) for v in vals):
+        return None
+    x1, x2 = sorted((max(0.0, min(1.0, vals[0])), max(0.0, min(1.0, vals[2]))))
+    y1, y2 = sorted((max(0.0, min(1.0, vals[1])), max(0.0, min(1.0, vals[3]))))
+    if x2 <= x1 or y2 <= y1:
+        return None
+    return [round(x1, 4), round(y1, 4), round(x2, 4), round(y2, 4)]
+
+
+def _union_norm_boxes(first, second) -> list[float] | None:
+    box_a = _coerce_norm_box(first)
+    box_b = _coerce_norm_box(second)
+    if box_a is None:
+        return box_b
+    if box_b is None:
+        return box_a
+    return [
+        round(min(box_a[0], box_b[0]), 4),
+        round(min(box_a[1], box_b[1]), 4),
+        round(max(box_a[2], box_b[2]), 4),
+        round(max(box_a[3], box_b[3]), 4),
+    ]
+
+
 def _normalise_region_cues(cues: list[dict], merge_gap_ms: int) -> list[dict]:
     """Merge and de-overlap each ROI independently, then sort globally."""
     regions: list[tuple[object, list[dict]]] = []
@@ -151,6 +184,9 @@ def _normalise_region_cues(cues: list[dict], merge_gap_ms: int) -> list[dict]:
             previous = merged[-1] if merged else None
             if previous is not None and previous["text"] == cue["text"] and cue["start_ms"] - previous["end_ms"] <= merge_gap_ms:
                 previous["end_ms"] = max(previous["end_ms"], cue["end_ms"])
+                merged_box = _union_norm_boxes(previous.get("box"), cue.get("box"))
+                if merged_box is not None:
+                    previous["box"] = merged_box
             else:
                 merged.append(dict(cue))
 
@@ -199,6 +235,7 @@ def build_cues(
 
     for order, group in enumerate(groups):
         lines = []
+        cue_box: list[float] | None = None
         for line in group.get("lines", []):
             texts = clean_ocr_lines(line.get("text", ""), chinese_only=chinese_only)
             try:
@@ -207,7 +244,11 @@ def build_cues(
                 continue
             if not math.isfinite(confidence) or confidence < confidence_floor:
                 continue
-            lines.extend(text for text in texts if is_meaningful(text))
+            kept_texts = [text for text in texts if is_meaningful(text)]
+            if not kept_texts:
+                continue
+            lines.extend(kept_texts)
+            cue_box = _union_norm_boxes(cue_box, line.get("norm_box"))
         if not lines:
             continue
         try:
@@ -236,20 +277,76 @@ def build_cues(
             end_ms = min(duration_ms, start_ms + 1)
         if end_ms <= start_ms:
             continue
-        candidates.append({
+        candidate = {
             "start_ms": start_ms,
             "end_ms": end_ms,
             "text": "\n".join(lines),
             "region": group.get("region"),
             "order": order,
-        })
+        }
+        if cue_box is not None:
+            candidate["box"] = cue_box
+        candidates.append(candidate)
 
     fixed = _normalise_region_cues(candidates, gap_ms)
-    return [
-        {"start": cue["start_ms"] / 1000.0, "end": cue["end_ms"] / 1000.0,
-         "text": cue["text"], "region": cue["region"]}
-        for cue in fixed
-    ]
+    out: list[dict] = []
+    for cue in fixed:
+        item = {
+            "start": cue["start_ms"] / 1000.0,
+            "end": cue["end_ms"] / 1000.0,
+            "text": cue["text"],
+            "region": cue["region"],
+        }
+        if cue.get("box") is not None:
+            item["box"] = cue["box"]
+        out.append(item)
+    return out
+
+
+def merge_cues(cues: list[dict], video_duration: float, merge_gap: float = 0.45) -> list[dict]:
+    """Re-normalize and merge adjacent equal cues (preserving region & optional box)."""
+    try:
+        duration = float(video_duration)
+        gap = float(merge_gap)
+    except (TypeError, ValueError):
+        return cues
+    if not math.isfinite(duration) or not math.isfinite(gap) or duration <= 0:
+        return cues
+    duration_ms = _timestamp_ms(duration)
+    gap_ms = max(0, _timestamp_ms(max(0.0, gap)))
+    candidates: list[dict] = []
+    for order, cue in enumerate(cues):
+        text = str(cue.get("text") or "").strip()
+        if not text:
+            continue
+        start_ms = max(0, min(duration_ms, _timestamp_ms(float(cue.get("start") or 0.0))))
+        end_ms = max(0, min(duration_ms, _timestamp_ms(float(cue.get("end") or 0.0))))
+        if end_ms <= start_ms:
+            continue
+        item = {
+            "start_ms": start_ms,
+            "end_ms": end_ms,
+            "text": text,
+            "region": cue.get("region"),
+            "order": order,
+        }
+        norm_box = _coerce_norm_box(cue.get("box"))
+        if norm_box is not None:
+            item["box"] = norm_box
+        candidates.append(item)
+    fixed = _normalise_region_cues(candidates, gap_ms)
+    out: list[dict] = []
+    for cue in fixed:
+        entry = {
+            "start": cue["start_ms"] / 1000.0,
+            "end": cue["end_ms"] / 1000.0,
+            "text": cue["text"],
+            "region": cue["region"],
+        }
+        if cue.get("box") is not None:
+            entry["box"] = cue["box"]
+        out.append(entry)
+    return out
 
 
 def format_timestamp(seconds: float, sep: str = ",") -> str:
