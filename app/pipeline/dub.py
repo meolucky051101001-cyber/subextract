@@ -266,10 +266,14 @@ def _mux(
     base_volume: float,
     dub_volume: float,
     cancel_event,
+    audio_mode: str = "clean",
 ) -> None:
     output_path.parent.mkdir(parents=True, exist_ok=True)
     has_audio = _has_audio(video_path)
     ordered_clips = sorted(files)
+    mode = (audio_mode or "clean").strip().lower()
+    if mode not in {"clean", "mute", "duck"}:
+        mode = "clean"
     args = ["ffmpeg", "-y", "-v", "error", "-i", str(video_path)]
     for cue_index in ordered_clips:
         args += ["-i", str(files[cue_index])]
@@ -278,11 +282,7 @@ def _mux(
         args += ["-f", "lavfi", "-t", f"{max(0.1, duration):.3f}", "-i", "anullsrc=r=48000:cl=stereo"]
         audio_input_index = len(ordered_clips) + 1
 
-    lines: list[str] = [
-        f"[{audio_input_index}:a]anull[abase]" if not has_audio
-        else "[0:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
-             f"volume={base_volume:.3f}[abase]"
-    ]
+    lines: list[str] = []
     labels: list[str] = []
     for order, cue_index in enumerate(ordered_clips):
         lines.append(
@@ -291,11 +291,57 @@ def _mux(
             )
         )
         labels.append(f"dub{order}")
-    mix_inputs = "".join(f"[{label}]" for label in ["abase"] + labels)
-    lines.append(
-        f"{mix_inputs}amix=inputs={len(labels) + 1}:duration=first:normalize=0:dropout_transition=0,"
-        "alimiter=limit=0.95[aout]"
-    )
+
+    if not has_audio:
+        lines.append(f"[{audio_input_index}:a]anull[abase]")
+        mix_inputs = "".join(f"[{label}]" for label in ["abase"] + labels)
+        lines.append(
+            f"{mix_inputs}amix=inputs={len(labels) + 1}:duration=first:normalize=0:dropout_transition=0,"
+            "alimiter=limit=0.95[aout]"
+        )
+    elif mode == "mute":
+        lines.append(
+            "[0:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
+            "volume=0.000[abase]"
+        )
+        mix_inputs = "".join(f"[{label}]" for label in ["abase"] + labels)
+        lines.append(
+            f"{mix_inputs}amix=inputs={len(labels) + 1}:duration=first:normalize=0:dropout_transition=0,"
+            "alimiter=limit=0.95[aout]"
+        )
+    elif mode == "clean" and labels:
+        if len(labels) == 1:
+            lines.append("[dub0]asplit=2[dubmain][dubsc]")
+        else:
+            dub_inputs = "".join(f"[{label}]" for label in labels)
+            lines.append(
+                f"{dub_inputs}amix=inputs={len(labels)}:duration=longest:normalize=0:dropout_transition=0,"
+                "asplit=2[dubmain][dubsc]"
+            )
+        lines.append(
+            "[0:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
+            "bandreject=f=1200:width_type=h:w=1600,"
+            "equalizer=f=450:width_type=h:width=300:g=-14,"
+            "equalizer=f=2400:width_type=h:width=1000:g=-12,"
+            "volume=0.22[abg_pre]"
+        )
+        lines.append(
+            "[abg_pre][dubsc]sidechaincompress=threshold=0.012:ratio=12:attack=12:release=260:makeup=1[abase]"
+        )
+        lines.append(
+            "[abase][dubmain]amix=inputs=2:duration=first:normalize=0:dropout_transition=0,"
+            "alimiter=limit=0.95[aout]"
+        )
+    else:
+        lines.append(
+            "[0:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
+            f"volume={base_volume:.3f}[abase]"
+        )
+        mix_inputs = "".join(f"[{label}]" for label in ["abase"] + labels)
+        lines.append(
+            f"{mix_inputs}amix=inputs={len(labels) + 1}:duration=first:normalize=0:dropout_transition=0,"
+            "alimiter=limit=0.95[aout]"
+        )
     filter_path = output_path.parent / "dub_filter.txt"
     filter_path.write_text(";\n".join(lines), encoding="utf-8")
     args += ["-filter_complex_script", str(filter_path), "-map", "0:v:0", "-map", "[aout]"]
@@ -340,6 +386,7 @@ def run_dubbing(
     voice: str = DEFAULT_VOICE,
     voice_label: str = DEFAULT_VOICE_LABEL,
     source_name: str = "",
+    audio_mode: str = "clean",
     cancel_event=None,
     progress=None,
 ) -> dict:
@@ -383,6 +430,7 @@ def run_dubbing(
             DEFAULT_BASE_VOLUME,
             DEFAULT_DUB_VOLUME,
             cancel_event,
+            audio_mode=audio_mode,
         )
     except Cancelled:
         raise

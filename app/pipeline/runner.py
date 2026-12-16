@@ -20,8 +20,8 @@ from .detect import (
 )
 from .ffmpeg_io import make_multi_plan, probe_video, stream_roi_frames
 from .ocr import get_engine, prepare_line
-from .post import build_cues, clean_ocr_lines, fix_ocr_text, ocr_text_key
-from .translate import TARGET_LABELS, translate_cues
+from .post import _HAN, build_cues, clean_ocr_lines, fix_ocr_text, merge_cues, ocr_text_key
+from .translate import TARGET_LABELS, translate_cues, verify_ocr_crops
 
 
 MAX_GROUP_SECONDS = 12.0
@@ -42,6 +42,7 @@ class RunParams:
     dub_voice: str = "BV562_streaming"
     dub_voice_label: str = "Chí Mai"
     dub_output_dir: str = r"D:\banve"
+    dub_audio_mode: str = "clean"
     source_name: str = ""
 
 
@@ -57,10 +58,11 @@ class _Group:
     spread: list[tuple[float, np.ndarray]] = field(default_factory=list)
     spread_step: float = 1.0
     window_continuation: bool = False
+    all_boxes: list[tuple[int, int, int, int]] = field(default_factory=list)
 
 
 def _add_best(group: _Group, sharp: float, t: float, frame: np.ndarray) -> None:
-    if len(group.best) < 2:
+    if len(group.best) < 3:
         group.best.append((sharp, t, frame.copy()))
     elif sharp > group.best[-1][0]:
         group.best[-1] = (sharp, t, frame.copy())
@@ -174,6 +176,108 @@ def _mean_conf(lines: list[dict]) -> float:
     return float(np.mean([line["conf"] for line in lines]))
 
 
+def _polish_cues_with_gemini(
+    video_path: Path,
+    cues: list[dict],
+    duration: float,
+    params: RunParams,
+    api_keys: list[str],
+    cancel_event,
+    report,
+) -> list[dict]:
+    if not cues or not api_keys or not Path(video_path).is_file():
+        return cues
+    cap = cv2.VideoCapture(str(video_path))
+    if not cap.isOpened():
+        return cues
+    crop_items: list[tuple[int, bytes, str]] = []
+    try:
+        rois = list(params.rois) or [(0.0, 0.68, 1.0, 0.32)]
+        for idx, cue in enumerate(cues):
+            if cancel_event.is_set():
+                raise Cancelled()
+            t_mid = min(max(0.0, duration - 0.05), max(0.0, float(cue["start"]) * 0.4 + float(cue["end"]) * 0.6))
+            cap.set(cv2.CAP_PROP_POS_MSEC, t_mid * 1000.0)
+            ok, bgr = cap.read()
+            if not ok or bgr is None or bgr.size == 0:
+                continue
+            fh, fw = bgr.shape[:2]
+            raw_box = cue.get("box")
+            if isinstance(raw_box, (list, tuple)) and len(raw_box) == 4:
+                bx1, by1, bx2, by2 = [float(v) for v in raw_box]
+            else:
+                ri = int(cue.get("region") or 0)
+                rx, ry, rw, rh = rois[ri] if 0 <= ri < len(rois) else rois[0]
+                bx1, by1, bx2, by2 = float(rx), float(ry), float(rx + rw), float(ry + rh)
+            cx = 0.5 * (bx1 + bx2)
+            half_w = max((bx2 - bx1) * 0.5 + 0.16, 0.28)
+            x1 = max(0.0, cx - half_w)
+            x2 = min(1.0, cx + half_w)
+            y1 = max(0.0, by1 - 0.035)
+            y2 = min(1.0, by2 + 0.035)
+            px1, py1 = int(x1 * fw), int(y1 * fh)
+            px2, py2 = max(px1 + 8, int(x2 * fw)), max(py1 + 8, int(y2 * fh))
+            sub = bgr[py1:py2, px1:px2]
+            if sub.size == 0:
+                continue
+            if sub.shape[1] > 960:
+                scale = 960.0 / float(sub.shape[1])
+                sub = cv2.resize(sub, (960, max(16, int(sub.shape[0] * scale))), interpolation=cv2.INTER_AREA)
+            ok_enc, buf = cv2.imencode(".jpg", sub, [cv2.IMWRITE_JPEG_QUALITY, 90])
+            if ok_enc:
+                crop_items.append((idx, buf.tobytes(), str(cue.get("text") or "")))
+    finally:
+        cap.release()
+
+    if not crop_items:
+        return cues
+
+    report("translate", 0.915, f"Đang kiểm tra chuẩn xác chữ gốc ({len(crop_items)} cue)…")
+    try:
+        verified = verify_ocr_crops(
+            crop_items,
+            api_keys,
+            langs=params.langs,
+            model=params.translate_model,
+            cancel_event=cancel_event,
+        )
+    except Cancelled:
+        raise
+    except Exception:
+        return cues
+
+    if not verified:
+        return cues
+
+    chinese_only = set(params.langs) == {"zh"}
+    rois = list(params.rois) or [(0.0, 0.68, 1.0, 0.32)]
+    refined: list[dict] = []
+    for idx, cue in enumerate(cues):
+        if idx in verified:
+            rows = clean_ocr_lines(verified[idx], chinese_only=chinese_only)
+            cleaned = "\n".join(fix_ocr_text(r) for r in rows).strip()
+            if not cleaned:
+                continue
+            updated = dict(cue)
+            if cleaned != str(cue.get("text") or "").strip():
+                raw_box = updated.get("box")
+                if isinstance(raw_box, (list, tuple)) and len(raw_box) == 4:
+                    ri = int(updated.get("region") or 0)
+                    rx, ry, rw, rh = rois[ri] if 0 <= ri < len(rois) else rois[0]
+                    bx1, by1, bx2, by2 = [float(v) for v in raw_box]
+                    updated["box"] = [
+                        round(max(float(rx), bx1 - 0.025), 4),
+                        round(max(float(ry), by1 - 0.008), 4),
+                        round(min(float(rx + rw), bx2 + 0.025), 4),
+                        round(min(float(ry + rh), by2 + 0.008), 4),
+                    ]
+            updated["text"] = cleaned
+            refined.append(updated)
+        else:
+            refined.append(cue)
+    return merge_cues(refined, duration, params.merge_gap)
+
+
 def run_pipeline(
     video_path: Path,
     work_dir: Path,
@@ -254,32 +358,35 @@ def run_pipeline(
             path.write_bytes(buf.tobytes())
             candidates.append({"path": str(path), "boxes": det.boxes, "t": frame_t})
             slot += 1
-        # Cue dài: thêm khung phủ đều thời gian để bắt được lúc chữ đổi.
-        if end - group.start > 4.0:
-            for frame_t, frame in group.spread:
-                det = detect_text(frame, stable=group.stable)
-                if not det.boxes:
-                    continue
-                if max(b[3] - b[1] for b in det.boxes) < min_line_h:
-                    continue
-                path = crops_dir / f"g{index:05d}_{slot}.jpg"
-                ok, buf = cv2.imencode(
-                    ".jpg",
-                    cv2.cvtColor(frame, cv2.COLOR_RGB2BGR),
-                    [cv2.IMWRITE_JPEG_QUALITY, 93],
-                )
-                if not ok:
-                    continue
-                path.write_bytes(buf.tobytes())
-                candidates.append({"path": str(path), "boxes": det.boxes, "t": frame_t})
-                slot += 1
+        # Cue dài: thêm khung phủ đều thời gian để bắt được lúc chữ đổi; cue ngắn thêm 1 khung giữa nếu cần.
+        extra_spread = group.spread if end - group.start > 4.0 else (group.spread[len(group.spread) // 2:len(group.spread) // 2 + 1] if group.spread else [])
+        for frame_t, frame in extra_spread:
+            if end - group.start <= 4.0 and any(abs(c["t"] - frame_t) < 0.25 for c in candidates):
+                continue
+            det = detect_text(frame, stable=group.stable)
+            if not det.boxes:
+                continue
+            if max(b[3] - b[1] for b in det.boxes) < min_line_h:
+                continue
+            path = crops_dir / f"g{index:05d}_{slot}.jpg"
+            ok, buf = cv2.imencode(
+                ".jpg",
+                cv2.cvtColor(frame, cv2.COLOR_RGB2BGR),
+                [cv2.IMWRITE_JPEG_QUALITY, 93],
+            )
+            if not ok:
+                continue
+            path.write_bytes(buf.tobytes())
+            candidates.append({"path": str(path), "boxes": det.boxes, "t": frame_t})
+            slot += 1
         if candidates:
             if merge_into is not None:
                 merge_into["end"] = end
                 merge_into["candidates"].extend(candidates)
+                merge_into.setdefault("all_boxes", []).extend(group.all_boxes)
             else:
                 groups_meta.append({"start": group.start, "end": end, "candidates": candidates,
-                                    "region": group.ri})
+                                    "region": group.ri, "all_boxes": list(group.all_boxes)})
 
     def feed_region(ri: int, t: float, det, sub_frame: np.ndarray) -> None:
         cur = curs[ri]
@@ -288,11 +395,13 @@ def run_pipeline(
                 curs[ri] = _Group(
                     start=t, ref=det, last_t=t, best=[],
                     region_w=regions[ri][2], stable=stable_regions[ri], ri=ri,
+                    all_boxes=list(det.boxes),
                 )
                 _add_best(curs[ri], det.sharp, t, sub_frame)
                 _add_spread(curs[ri], t, sub_frame)
             elif t - cur.start < MAX_GROUP_SECONDS and same_state(cur.ref, det):
                 cur.last_t = t
+                cur.all_boxes.extend(det.boxes)
                 _add_best(cur, det.sharp, t, sub_frame)
                 _add_spread(cur, t, sub_frame)
             else:
@@ -305,6 +414,7 @@ def run_pipeline(
                     start=t, ref=det, last_t=t, best=[],
                     region_w=regions[ri][2], stable=stable_regions[ri], ri=ri,
                     window_continuation=window_continuation,
+                    all_boxes=list(det.boxes),
                 )
                 _add_best(curs[ri], det.sharp, t, sub_frame)
                 _add_spread(curs[ri], t, sub_frame)
@@ -416,6 +526,18 @@ def run_pipeline(
                 candidates = _temporal_candidates(candidates)
             else:
                 candidates = candidates[:4]
+            ri = int(group.get("region") or 0)
+            rx, ry, _rw, _rh = regions[ri] if 0 <= ri < len(regions) else (0, 0, plan.out_w, plan.out_h)
+            vid_w = max(1, int(getattr(info, "width", 0) or plan.out_w or 1))
+            vid_h = max(1, int(getattr(info, "height", 0) or plan.out_h or 1))
+            crop_rect = getattr(plan, "crop", None)
+            ux1, uy1, uw, uh = (
+                crop_rect if (isinstance(crop_rect, (tuple, list)) and len(crop_rect) == 4)
+                else (0, 0, vid_w, vid_h)
+            )
+            sx = uw / max(1, plan.out_w)
+            sy = uh / max(1, plan.out_h)
+
             reads: list[tuple[float, list[dict], float]] = []
             for candidate in candidates:
                 image = cv2.imread(candidate["path"], cv2.IMREAD_COLOR)
@@ -433,18 +555,60 @@ def run_pipeline(
                     ))
                     if not text:
                         continue
+                    bx1, by1, bx2, by2 = box
+                    nx1 = max(0.0, min(1.0, (ux1 + (rx + bx1) * sx) / vid_w))
+                    ny1 = max(0.0, min(1.0, (uy1 + (ry + by1) * sy) / vid_h))
+                    nx2 = max(0.0, min(1.0, (ux1 + (rx + bx2) * sx) / vid_w))
+                    ny2 = max(0.0, min(1.0, (uy1 + (ry + by2) * sy) / vid_h))
                     lines.append({
                         "text": text,
                         "conf": conf,
                         "y": box[1],
                         "ny": round(box[1] / max(1, plan.out_h), 1),
                         "box": tuple(box),
+                        "norm_box": [round(nx1, 4), round(ny1, 4), round(nx2, 4), round(ny2, 4)],
                     })
                 lines.sort(key=lambda line: line["y"])
                 score = _mean_conf(lines)
+                if lines and set(params.langs) == {"zh"}:
+                    han_cnt = sum(len(_HAN.findall(line.get("text") or "")) for line in lines)
+                    if han_cnt <= 1 and score < 0.88:
+                        score *= 0.72
                 reads.append((float(candidate.get("t") or 0.0), lines, score))
-                if not long_cue and score >= 0.6:
+                if not long_cue and score >= 0.86:
                     break
+
+            def to_norm_box(bx1: int, by1: int, bx2: int, by2: int) -> list[float]:
+                nx1 = max(0.0, min(1.0, (ux1 + (rx + bx1) * sx) / vid_w))
+                ny1 = max(0.0, min(1.0, (uy1 + (ry + by1) * sy) / vid_h))
+                nx2 = max(0.0, min(1.0, (ux1 + (rx + bx2) * sx) / vid_w))
+                ny2 = max(0.0, min(1.0, (uy1 + (ry + by2) * sy) / vid_h))
+                return [round(nx1, 4), round(ny1, 4), round(nx2, 4), round(ny2, 4)]
+
+            def expand_lines(target_lines: list[dict], pool_boxes: list[tuple[int, int, int, int]]) -> list[dict]:
+                if not target_lines or not pool_boxes:
+                    return target_lines
+                for line in target_lines:
+                    bx1, by1, bx2, by2 = line["box"]
+                    bh = max(1, by2 - by1)
+                    by_mid = (by1 + by2) * 0.5
+                    ex1, ey1, ex2, ey2 = bx1, by1, bx2, by2
+                    for dx1, dy1, dx2, dy2 in pool_boxes:
+                        if dx2 <= dx1 or dy2 <= dy1:
+                            continue
+                        dh = max(1, dy2 - dy1)
+                        overlap_y = min(by2, dy2) - max(by1, dy1)
+                        if overlap_y < 0.45 * min(bh, dh):
+                            continue
+                        dy_mid = (dy1 + dy2) * 0.5
+                        if abs(dy_mid - by_mid) > max(16.0, bh * 0.75):
+                            continue
+                        ex1 = min(ex1, dx1)
+                        ey1 = min(ey1, dy1)
+                        ex2 = max(ex2, dx2)
+                        ey2 = max(ey2, dy2)
+                    line["norm_box"] = to_norm_box(ex1, ey1, ex2, ey2)
+                return target_lines
 
             if long_cue and len(reads) >= 2:
                 reads.sort(key=lambda r: r[0])
@@ -453,23 +617,31 @@ def run_pipeline(
                     key = ocr_text_key([line["text"] for line in lines])
                     if runs and runs[-1]["lines"] and _same_text(runs[-1]["key"], key):
                         runs[-1]["end"] = t
+                        runs[-1]["boxes"].extend(line["box"] for line in lines)
                         if score > runs[-1]["score"]:
                             runs[-1]["lines"], runs[-1]["score"] = lines, score
                     else:
                         runs.append({"key": key, "start": t, "end": t,
-                                     "lines": lines, "score": score})
+                                     "lines": lines, "score": score,
+                                     "boxes": [line["box"] for line in lines]})
                 runs = [r for r in runs if r["lines"]]
                 for i, run in enumerate(runs):
                     run_end = runs[i + 1]["start"] if i + 1 < len(runs) else float(group["end"])
                     if run_end - run["start"] < params.min_duration:
                         run_end = min(float(group["end"]), run["start"] + params.min_duration)
                     ocr_groups.append({"start": run["start"], "end": run_end,
-                                       "lines": run["lines"], "region": group["region"]})
+                                       "lines": expand_lines(run["lines"], run["boxes"]),
+                                       "region": group["region"]})
             else:
                 best = max(reads, key=lambda r: r[2]) if reads else None
+                pool = list(group.get("all_boxes") or [])
+                if not pool:
+                    for c in group.get("candidates", []):
+                        pool.extend(c.get("boxes") or ())
                 ocr_groups.append({
                     "start": group["start"], "end": group["end"],
-                    "lines": best[1] if best else [], "region": group["region"],
+                    "lines": expand_lines(best[1], pool) if best else [],
+                    "region": group["region"],
                 })
             report(
                 "ocr",
@@ -499,9 +671,21 @@ def run_pipeline(
         if params.translate_to and cues:
             if cancel_event.is_set():
                 raise Cancelled()
+            api_keys = get_gemini_keys()
+            cues = _polish_cues_with_gemini(
+                video_path=video_path,
+                cues=cues,
+                duration=info.duration,
+                params=params,
+                api_keys=api_keys,
+                cancel_event=cancel_event,
+                report=report,
+            )
+        if params.translate_to and cues:
+            if cancel_event.is_set():
+                raise Cancelled()
             label = TARGET_LABELS.get(params.translate_to, params.translate_to)
             report("translate", 0.93, f"Đang dịch {len(cues)} cue sang {label}…")
-            api_keys = get_gemini_keys()
 
             def on_translate(done: int, total: int) -> None:
                 report(
@@ -567,6 +751,7 @@ def run_pipeline(
                     voice=params.dub_voice,
                     voice_label=params.dub_voice_label,
                     source_name=params.source_name,
+                    audio_mode=params.dub_audio_mode,
                     cancel_event=cancel_event,
                     progress=on_dub,
                 )

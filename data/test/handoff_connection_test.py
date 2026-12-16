@@ -347,6 +347,124 @@ class ToolV1ApiTests(IsolatedToolV1TestCase):
         self.assertEqual(self.client.post(SEND_PATH, json={}).status_code, 409)
         self.assertEqual([req.selector for req in self.requests()], ["/api/handoff/import", "/api/handoff/render"])
 
+    def test_tight_box_preserved_and_audio_filter_mode_forwarded(self):
+        from app.pipeline.post import build_cues
+        groups = [
+            {
+                "start": 0.0,
+                "end": 1.2,
+                "region": 0,
+                "lines": [{"text": "你好世界", "conf": 0.95, "norm_box": [0.18, 0.79, 0.82, 0.87]}],
+            },
+            {
+                "start": 1.3,
+                "end": 2.4,
+                "region": 0,
+                "lines": [{"text": "你好世界", "conf": 0.96, "norm_box": [0.16, 0.78, 0.84, 0.88]}],
+            },
+        ]
+        built = build_cues(groups, video_duration=5.0, merge_gap=0.45)
+        self.assertEqual(len(built), 1)
+        self.assertEqual(built[0]["box"], [0.16, 0.78, 0.84, 0.88])
+
+        self.job.cues = [{"id": "c1", "start": 0.0, "end": 1.2, "text": "你好世界",
+                          "trans": "Xin chào", "region": 0, "box": [0.16, 0.78, 0.84, 0.88]},
+                         {"id": "c2", "start": 1.5, "end": 2.5, "text": "第二句",
+                          "trans": "Câu hai", "region": 1}]
+        self.opener.open.side_effect = [reply({"stem": "imported-tight"}), reply({"job_id": "remote-tight"})]
+        resp = self.client.post(SEND_PATH, json={"audio_filter_mode": "mute", "blur_radius": 20})
+        self.assertEqual(resp.status_code, 200, resp.text)
+        imported, rendered = [json.loads(req.data) for req in self.requests()]
+        self.assertEqual(imported["cues"][0]["box"], [0.16, 0.78, 0.84, 0.88])
+        self.assertEqual(imported["cues"][1]["box"], [.4, .5, .6, .8])
+        self.assertEqual(rendered["audio_filter_mode"], "mute")
+
+        self.opener.open.side_effect = [
+            reply({"ok": True, "version": 1, "voices": [{"id": "v1", "label": "Chí Mai"}],
+                   "audio_settings": {"separation_mode": "roformer", "bgm_volume_db": -2.0},
+                   "output_dir": r"D:\banve"}),
+            http_error(404, "Probe miss"),
+        ]
+        opts = self.client.get("/api/tool-v1/options")
+        self.assertEqual(opts.status_code, 200)
+        self.assertEqual(opts.json()["voices"][0]["id"], "v1")
+        self.assertEqual(opts.json()["audio_settings"]["separation_mode"], "roformer")
+
+    def test_health_cors_scoped_to_loopback_health_only(self):
+        ok_resp = self.client.get("/api/health", headers={"Origin": "http://127.0.0.1:8088"})
+        self.assertEqual(ok_resp.status_code, 200)
+        self.assertEqual(ok_resp.headers.get("access-control-allow-origin"), "http://127.0.0.1:8088")
+
+        evil_resp = self.client.get("/api/health", headers={"Origin": "https://evil.example"})
+        self.assertEqual(evil_resp.status_code, 200)
+        self.assertIsNone(evil_resp.headers.get("access-control-allow-origin"))
+
+        with patch.object(api, "save_settings", side_effect=lambda payload: dict(self.settings)):
+            put_resp = self.client.put(
+                "/api/settings",
+                json={},
+                headers={"Origin": "http://127.0.0.1:8088"},
+            )
+            self.assertEqual(put_resp.status_code, 200)
+            self.assertIsNone(put_resp.headers.get("access-control-allow-origin"))
+
+    def test_handoff_studio_imports_without_rendering_and_preserves_stage(self):
+        self.opener.open.side_effect = [reply({"stem": "subextract_" + "ab" * 16, "cue_count": 2, "translated_count": 2})]
+        resp = self.client.post(SEND_PATH + "/studio", json={"target_lang": "vi"})
+        self.assertEqual(resp.status_code, 200, resp.text)
+        data = resp.json()
+        self.assertEqual(data["handoff"]["status"], "imported")
+        self.assertEqual(data["studio_url"], f"{BASE}/quy-trinh?stem={'subextract_' + 'ab' * 16}")
+        self.assertEqual([req.selector for req in self.requests()], ["/api/handoff/import"])
+
+        polled = self.client.get(SEND_PATH)
+        self.assertEqual(polled.status_code, 200)
+        self.assertEqual(polled.json()["handoff"]["status"], "imported")
+        self.assertEqual(polled.json()["handoff"]["stage"], "Đã gửi vào Studio Tool V1 — sẵn sàng chỉnh sửa")
+
+        self.opener.open.side_effect = [reply({"stem": "rendered-after-import"}), reply({"job_id": "remote-2"})]
+        rendered = self.client.post(SEND_PATH, json={})
+        self.assertEqual(rendered.status_code, 200, rendered.text)
+        self.assertEqual(rendered.json()["handoff"]["audio_filter_mode"], "auto")
+
+    def test_get_handoff_404_unlocks_active_job_for_retry(self):
+        self.job.stats["handoff"] = {
+            "attempt_id": "stuck-1",
+            "status": "running",
+            "progress": 12,
+            "stage": "Đang render...",
+            "base_url": BASE,
+            "remote_job_id": "missing-remote-id",
+            "queue_position": 2,
+        }
+        self.opener.open.side_effect = [http_error(404, "Không tìm thấy job handoff")]
+        resp = self.client.get(SEND_PATH)
+        self.assertEqual(resp.status_code, 200, resp.text)
+        record = resp.json()["handoff"]
+        self.assertEqual(record["status"], "error")
+        self.assertIn("404", record["error"])
+        self.assertNotIn("queue_position", record)
+
+        self.opener.open.side_effect = [reply({"stem": "retry-after-404"}), reply({"job_id": "remote-ok"})]
+        retried = self.client.post(SEND_PATH, json={})
+        self.assertEqual(retried.status_code, 200, retried.text)
+
+    def test_cancel_handoff_404_unlocks_active_job_instead_of_502(self):
+        self.job.stats["handoff"] = {
+            "attempt_id": "stuck-2",
+            "status": "running",
+            "progress": 40,
+            "base_url": BASE,
+            "remote_job_id": "missing-remote-id",
+            "queue_position": 1,
+        }
+        self.opener.open.side_effect = [http_error(404, "Không tìm thấy job handoff")]
+        resp = self.client.post(SEND_PATH + "/cancel")
+        self.assertEqual(resp.status_code, 200, resp.text)
+        record = resp.json()["handoff"]
+        self.assertEqual(record["status"], "cancelled")
+        self.assertNotIn("queue_position", record)
+
 
 if __name__ == "__main__":
     unittest.main()

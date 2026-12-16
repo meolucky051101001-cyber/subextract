@@ -115,6 +115,33 @@ class ChineseSourceTests(unittest.TestCase):
                                        langs=["vi", "en", "zh"])
         self.assertEqual([cue["text"] for cue in result["cues"]], ["English", "Giá 20 đồng", "第2集"])
 
+    def test_stacked_top_bar_merges_and_leading_punctuation_strips(self):
+        from app.pipeline.detect import _merge_boxes
+        from app.pipeline.post import merge_cues
+        from app.pipeline.translate import verify_ocr_crops
+
+        merged = _merge_boxes([(427, 204, 647, 217), (426, 217, 655, 277)])
+        self.assertEqual(merged, [(426, 204, 655, 277)])
+        two_lines = _merge_boxes([(100, 100, 500, 140), (100, 152, 500, 192)])
+        self.assertEqual(len(two_lines), 2)
+
+        self.assertEqual(clean_ocr_lines(":.不可以\n2个\nMUJI卡片盒2个", chinese_only=True),
+                         ["不可以", "2个", "MUJI卡片盒2个"])
+
+        collapsed = merge_cues([
+            {"start": 7.8, "end": 8.4, "text": "不..不可以!", "region": 0, "box": [0.35, 0.78, 0.65, 0.82]},
+            {"start": 8.4, "end": 9.4, "text": "不..不可以!", "region": 0, "box": [0.30, 0.77, 0.67, 0.83]},
+        ], video_duration=11.4, merge_gap=0.45)
+        self.assertEqual(len(collapsed), 1)
+        self.assertEqual((collapsed[0]["start"], collapsed[0]["end"]), (7.8, 9.4))
+        self.assertEqual(collapsed[0]["box"], [0.3, 0.77, 0.67, 0.83])
+
+        fake_payload = {"candidates": [{"content": {"parts": [{"text": '{"items": [{"id": 0, "text": "不可以"}]}'}]}}]}
+        with patch("app.pipeline.translate._generate", return_value=fake_payload) as mock_gen:
+            res = verify_ocr_crops([(0, b"\xff\xd8\xff", "以")], ["secret-key-123"], langs=["zh"])
+        self.assertEqual(res, {0: "不可以"})
+        self.assertEqual(mock_gen.call_count, 1)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

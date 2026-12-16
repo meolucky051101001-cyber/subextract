@@ -150,6 +150,22 @@ def _clamp(value: float, low: float, high: float) -> float:
     return max(low, min(high, value))
 
 
+def _coerce_box(raw: Any) -> list[float] | None:
+    if not isinstance(raw, (list, tuple)) or len(raw) != 4:
+        return None
+    try:
+        vals = [float(v) for v in raw]
+    except (TypeError, ValueError):
+        return None
+    if not all(v == v and abs(v) != float("inf") for v in vals):
+        return None
+    x1, x2 = sorted((_clamp(vals[0], 0.0, 1.0), _clamp(vals[2], 0.0, 1.0)))
+    y1, y2 = sorted((_clamp(vals[1], 0.0, 1.0), _clamp(vals[3], 0.0, 1.0)))
+    if x2 - x1 < 0.005 or y2 - y1 < 0.005:
+        return None
+    return [round(x1, 4), round(y1, 4), round(x2, 4), round(y2, 4)]
+
+
 def _box_for(region: Any, rois: list[list[float]]) -> list[float]:
     try:
         index = int(region)
@@ -191,7 +207,7 @@ def build_payload(job: Any, target_lang: str = "") -> dict:
             "end": float(cue.get("end") or 0.0),
             "text": text,
             "trans": trans,
-            "box": _box_for(cue.get("region"), rois),
+            "box": _coerce_box(cue.get("box")) or _box_for(cue.get("region"), rois),
         })
     if not cues:
         raise HandoffError("Job chưa có cue nào để gửi sang Tool V1.")
@@ -230,6 +246,13 @@ def connection(base: str) -> dict:
     if not isinstance(probe, dict) or probe.get("probe_status") != 404:
         raise HandoffError("Không xác minh được quyền gửi sang Tool V1.")
     return remote
+
+
+def import_only(base: str, payload: dict) -> dict:
+    """Chỉ nạp phụ đề và video vào Tool V1 Studio (/api/handoff/import), chưa khởi động render."""
+    url = resolve_url(base)
+    imported = _request(url, "/api/handoff/import", payload, timeout=IMPORT_TIMEOUT)
+    return {"imported": imported, "base_url": url}
 
 
 def import_and_render(base: str, payload: dict, options: dict | None = None) -> dict:

@@ -22,7 +22,7 @@ _CLOSE_KERNEL = cv2.getStructuringElement(cv2.MORPH_RECT, (17, 3))
 _OPEN_KERNEL = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
 
 
-def _merge_boxes(boxes: list[Box]) -> list[Box]:
+def _merge_boxes(boxes: list[Box], max_line_h: int = 96) -> list[Box]:
     if not boxes:
         return []
     items = sorted(boxes, key=lambda r: (r[1], r[0]))
@@ -33,13 +33,19 @@ def _merge_boxes(boxes: list[Box]) -> list[Box]:
         for b in items:
             merged = False
             for i, a in enumerate(out):
+                bh_a, bh_b = a[3] - a[1], b[3] - b[1]
                 overlap = min(a[3], b[3]) - max(a[1], b[1])
-                min_h = min(a[3] - a[1], b[3] - b[1])
+                min_h = min(bh_a, bh_b)
+                max_h = max(bh_a, bh_b)
                 x_overlap = min(a[2], b[2]) - max(a[0], b[0])
                 min_w = min(a[2] - a[0], b[2] - b[0])
+                gap_y = max(0, max(a[1], b[1]) - min(a[3], b[3]))
+                comb_h = max(a[3], b[3]) - min(a[1], b[1])
                 if min_h > 0 and min_w > 0 and (
-                    (overlap / min_h > 0.45 and max(a[0], b[0]) - min(a[2], b[2]) < 1.2 * max(a[3] - a[1], b[3] - b[1]))
+                    (overlap / min_h > 0.45 and max(a[0], b[0]) - min(a[2], b[2]) < 1.2 * max_h)
                     or (overlap / min_h > 0.15 and x_overlap / min_w > 0.6)
+                    or (min_h <= 0.35 * max_h and gap_y <= 6
+                        and x_overlap / min_w >= 0.65 and comb_h <= max_line_h)
                 ):
                     out[i] = (
                         min(a[0], b[0]), min(a[1], b[1]),
@@ -89,7 +95,7 @@ def _find_boxes(mask: np.ndarray, raw: np.ndarray) -> list[Box]:
         if float(np.median(heights)) < h * 0.16:
             continue
         rects.append((x, y, x + w, y + h))
-    return _merge_boxes(rects)
+    return _merge_boxes(rects, max_line_h=max(96, int(h_img * 0.22)))
 
 
 def _primary_boxes(boxes: list[Box]) -> list[Box]:
@@ -131,8 +137,9 @@ def _split_multi_lines(box: Box, raw: np.ndarray) -> list[Box]:
         gaps.append((start, len(inactive)))
 
     cuts: list[int] = []
+    min_seg_h = max(12, int(len(rows) * 0.24))
     for top, bottom in gaps:
-        if top <= 3 or bottom >= len(rows) - 3 or bottom - top < 4:
+        if top < min_seg_h or len(rows) - bottom < min_seg_h or bottom - top < 4:
             continue
         if rows[:top].max(initial=0) < peak * 0.3 or rows[bottom:].max(initial=0) < peak * 0.3:
             continue

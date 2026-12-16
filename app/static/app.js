@@ -62,15 +62,20 @@ const els = {
   exportVariant: $("#exportVariant"),
   downloadDubBtn: $("#downloadDubBtn"),
   dubResult: $("#dubResult"),
-  dubEnabled: $("#dubEnabled"),
-  dubHint: $("#dubHint"),
+  audioFilterMode: $("#audioFilterMode"),
+  glossaryCount: $("#glossaryCount"),
+  toolV1ConfigDetails: $("#toolV1ConfigDetails"),
+  toolV1SummaryState: $("#toolV1SummaryState"),
   toolV1Url: $("#toolV1Url"),
   saveToolV1Btn: $("#saveToolV1Btn"),
   toolV1State: $("#toolV1State"),
+  toolV1Voice: $("#toolV1Voice"),
+  settingsHandoffStatus: $("#settingsHandoffStatus"),
   toolV1Connection: $("#toolV1Connection"),
   toolV1Dashboard: $("#toolV1Dashboard"),
   checkToolV1Btn: $("#checkToolV1Btn"),
   handoffBlur: $("#handoffBlur"),
+  handoffStudioBtn: $("#handoffStudioBtn"),
   handoffBtn: $("#handoffBtn"),
   handoffPanel: $("#handoffPanel"),
   handoffStage: $("#handoffStage"),
@@ -78,6 +83,7 @@ const els = {
   handoffBar: $("#handoffBar"),
   handoffNote: $("#handoffNote"),
   handoffOut: $("#handoffOut"),
+  handoffStudioLink: $("#handoffStudioLink"),
   handoffCancelBtn: $("#handoffCancelBtn"),
   handoffCloseBtn: $("#handoffCloseBtn"),
   cueList: $("#cueList"),
@@ -134,6 +140,7 @@ const state = {
   dubOutputDir: "D:\\banve",
   dubVoiceLabel: "Chí Mai",
   toolV1Url: "http://127.0.0.1:8088",
+  toolV1OutputDir: "",
   toolV1Connected: null,
   toolV1CheckSeq: 0,
   handoff: null,
@@ -356,7 +363,6 @@ async function loadSettings() {
     els.geminiModel.value = state.translateModel;
     state.dubVoiceLabel = data.dub_voice_label || "Chí Mai";
     state.dubOutputDir = data.dub_output_dir || "D:\\banve";
-    els.dubHint.textContent = `Video lồng tiếng xuất vào ${state.dubOutputDir}`;
     state.toolV1Url = data.tool_v1_url || "http://127.0.0.1:8088";
     els.toolV1Url.value = state.toolV1Url;
     checkToolV1Connection();
@@ -364,6 +370,9 @@ async function loadSettings() {
     els.glossaryInput.value = glossary
       .map((item) => `${item.src} = ${item.dst}`)
       .join("\n");
+    if (els.glossaryCount) {
+      els.glossaryCount.textContent = glossary.length ? `(${glossary.length})` : "";
+    }
     if (state.geminiConfigured) {
       setGeminiState("Đã lưu API key trên máy.", "ok");
       checkGeminiStatus();
@@ -397,6 +406,9 @@ async function saveGeminiSettings() {
     state.geminiConfigured = Boolean(data.gemini_configured);
     state.translateModel = data.translate_model || model;
     els.geminiKey.value = "";
+    if (els.glossaryCount) {
+      els.glossaryCount.textContent = pairs.length ? `(${pairs.length})` : "";
+    }
     showToast(
       "Đã lưu cài đặt dịch" + (skipped ? ` (bỏ qua ${skipped} dòng sai định dạng)` : ""),
       skipped ? "error" : "success"
@@ -428,10 +440,49 @@ async function saveToolV1Url() {
   } catch (err) {
     els.toolV1State.textContent = `Không lưu được: ${String(err.message || err).slice(0, 120)}`;
     els.toolV1State.className = "small bad";
+    if (els.toolV1SummaryState) {
+      els.toolV1SummaryState.textContent = "Lỗi URL";
+      els.toolV1SummaryState.className = "small bad";
+    }
+    if (els.toolV1ConfigDetails) els.toolV1ConfigDetails.open = true;
     showToast("Địa chỉ Tool V1 không hợp lệ", "error");
   } finally {
     els.saveToolV1Btn.disabled = false;
   }
+}
+
+function setToolV1Summary(text, cls) {
+  if (!els.toolV1SummaryState) return;
+  els.toolV1SummaryState.textContent = text;
+  els.toolV1SummaryState.className = cls;
+}
+
+async function fetchToolV1Options() {
+  if (!els.toolV1Voice) return;
+  try {
+    const res = await fetch("/api/tool-v1/options");
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.ok) return;
+    state.toolV1OutputDir = data.output_dir || state.toolV1OutputDir || "";
+    const defaultLabel = data.voice && data.voice.label ? ` (${data.voice.label})` : "";
+    const selectedBefore = els.toolV1Voice.value;
+    els.toolV1Voice.innerHTML = "";
+    const defOpt = document.createElement("option");
+    defOpt.value = "";
+    defOpt.textContent = `Theo mặc định Tool V1${defaultLabel}`;
+    els.toolV1Voice.appendChild(defOpt);
+    const voices = Array.isArray(data.voices) ? data.voices : [];
+    for (const v of voices) {
+      if (!v || !v.id) continue;
+      const opt = document.createElement("option");
+      opt.value = String(v.id);
+      opt.textContent = String(v.label || v.id);
+      els.toolV1Voice.appendChild(opt);
+    }
+    if (selectedBefore && Array.from(els.toolV1Voice.options).some((o) => o.value === selectedBefore)) {
+      els.toolV1Voice.value = selectedBefore;
+    }
+  } catch (err) {}
 }
 
 async function checkToolV1Connection() {
@@ -439,6 +490,7 @@ async function checkToolV1Connection() {
   els.checkToolV1Btn.disabled = true;
   els.toolV1Connection.textContent = "Đang kiểm tra kết nối dashboard…";
   els.toolV1Connection.className = "small muted";
+  setToolV1Summary("Đang kiểm tra…", "small muted");
   try {
     const res = await fetch("/api/tool-v1/status");
     const data = await res.json();
@@ -454,6 +506,10 @@ async function checkToolV1Connection() {
     els.toolV1Connection.className = state.toolV1Connected ? "small ok" : "small bad";
     els.toolV1State.textContent = message;
     els.toolV1State.className = els.toolV1Connection.className;
+    setToolV1Summary(state.toolV1Connected ? "Đã kết nối" : "Chưa kết nối", els.toolV1Connection.className);
+    if (state.toolV1Connected) {
+      fetchToolV1Options();
+    }
   } catch (err) {
     if (sequence !== state.toolV1CheckSeq) return;
     state.toolV1Connected = false;
@@ -461,6 +517,7 @@ async function checkToolV1Connection() {
     els.toolV1Connection.className = "small bad";
     els.toolV1State.textContent = els.toolV1Connection.textContent;
     els.toolV1State.className = "small bad";
+    setToolV1Summary("Chưa kết nối", "small bad");
   } finally {
     if (sequence === state.toolV1CheckSeq) {
       els.checkToolV1Btn.disabled = false;
@@ -480,6 +537,15 @@ function stopHandoffPolling() {
   }
 }
 
+function buildStudioUrl(record) {
+  if (!record) return "";
+  const rel = record.studio_url || (record.stem ? `/quy-trinh?stem=${encodeURIComponent(record.stem)}` : "");
+  if (!rel || !rel.startsWith("/")) return "";
+  const base = String(record.base_url || (els.toolV1Dashboard && els.toolV1Dashboard.href) || "http://127.0.0.1:8088")
+    .replace(/\/+$/, "");
+  return /^https?:\/\//i.test(base) ? base + rel : "";
+}
+
 function renderHandoff(record) {
   state.handoff = record || null;
   state.handoffFails = 0;
@@ -490,23 +556,42 @@ function renderHandoff(record) {
     panel.classList.remove("ok", "bad");
     els.handoffNote.textContent = "";
     els.handoffOut.textContent = "";
+    if (els.handoffStudioLink) {
+      els.handoffStudioLink.href = "#";
+      els.handoffStudioLink.classList.add("hidden");
+    }
     els.handoffBtn.textContent = "Blur che sub + xuất video";
     els.handoffBtn.disabled = state.running || state.handoffSending || state.toolV1Connected === false;
+    if (els.handoffStudioBtn) {
+      els.handoffStudioBtn.textContent = "Gửi sang Studio Edit ↗";
+      els.handoffStudioBtn.disabled = state.running || state.handoffSending || state.toolV1Connected === false;
+    }
+    if (els.settingsHandoffStatus) {
+      els.settingsHandoffStatus.classList.add("hidden");
+      els.settingsHandoffStatus.textContent = "";
+      els.settingsHandoffStatus.className = "stats small hidden";
+    }
     return;
   }
 
   const status = String(record.status || "queued");
   const active = HANDOFF_ACTIVE.includes(status);
+  const importedOnly = status === "imported";
   const confirming = status === "queued" && !record.remote_job_id;
   const queued = status === "queued" && Boolean(record.remote_job_id) && record.queue_position > 0;
   const pct = Math.max(0, Math.min(100, Number(record.progress) || 0));
   panel.classList.remove("hidden");
-  panel.classList.toggle("ok", status === "done");
+  panel.classList.toggle("ok", status === "done" || importedOnly);
   panel.classList.toggle("bad", status === "error" || status === "cancelled");
-  els.handoffBar.style.width = status === "done" ? "100%" : `${pct}%`;
-  els.handoffPct.textContent = status === "done" ? "100%" : `${pct}%`;
+  els.handoffBar.style.width = status === "done" ? "100%" : importedOnly ? "100%" : `${pct}%`;
+  els.handoffPct.textContent = status === "done" ? "100%" : importedOnly ? "Studio" : `${pct}%`;
   els.handoffStage.textContent = record.stage || (confirming
     ? "Đang xác nhận kết quả gửi sang Tool V1…" : "Đang chờ Tool V1 phản hồi…");
+  if (els.handoffStudioLink) {
+    const studioHref = buildStudioUrl(record);
+    els.handoffStudioLink.href = studioHref || "#";
+    els.handoffStudioLink.classList.toggle("hidden", !studioHref);
+  }
   els.handoffCancelBtn.classList.toggle("hidden", !active || status === "cancelling" || !record.remote_job_id);
   els.handoffCancelBtn.textContent = queued ? "Rút khỏi hàng chờ" : "Hủy render";
 
@@ -514,10 +599,12 @@ function renderHandoff(record) {
   if (queued && record.queue_position > 0) notes.push("Vị trí chờ: " + record.queue_position);
   if (record.cue_count) notes.push(`${record.cue_count} câu`);
   if (record.translated_count != null) notes.push(`${record.translated_count} bản dịch`);
+  if (importedOnly) notes.push("Chỉnh sửa & xuất trực tiếp trong Studio (/quy-trinh)");
   const result = record.result || {};
   if (status === "done") {
     const bits = [];
     if (result.voice) bits.push(`giọng ${result.voice}`);
+    if (result.audio_filter_mode) bits.push(`lọc âm ${result.audio_filter_mode}`);
     if (result.voiced_count != null) bits.push(`lồng tiếng ${result.voiced_count} câu`);
     if ((result.failed_cues || []).length) bits.push(`lỗi ${result.failed_cues.length} câu`);
     if (result.seconds != null) bits.push(`${result.seconds}s`);
@@ -527,10 +614,28 @@ function renderHandoff(record) {
   els.handoffNote.textContent = problem ? problem : notes.join(" · ");
   els.handoffOut.textContent = status === "done" ? String(result.delivered || result.final_video || "") : "";
 
+  if (els.settingsHandoffStatus) {
+    els.settingsHandoffStatus.classList.remove("hidden");
+    els.settingsHandoffStatus.className = "stats small " + (
+      (status === "done" || importedOnly) ? "ok" : (status === "error" || status === "cancelled") ? "bad" : ""
+    );
+    els.settingsHandoffStatus.textContent = status === "done"
+      ? `Tool V1 hoàn tất: ${result.delivered || result.final_video || "Đã xuất video"}`
+      : importedOnly
+        ? "Đã gửi vào Studio Tool V1 — bấm Mở Studio Edit để chỉnh sửa"
+        : problem
+          ? `Tool V1 lỗi: ${problem}`
+          : `Tool V1 (${status === "done" ? 100 : pct}%): ${els.handoffStage.textContent}`;
+  }
+
   els.handoffBtn.textContent = active
     ? confirming ? "Đang xác nhận gửi sang Tool V1…" : queued ? "Đang trong hàng chờ…" : "Đang render ở Tool V1…"
     : status === "done" ? "Xuất lại video có blur" : "Blur che sub + xuất video";
   els.handoffBtn.disabled = state.running || state.handoffSending || active || state.toolV1Connected === false;
+  if (els.handoffStudioBtn) {
+    els.handoffStudioBtn.textContent = "Gửi sang Studio Edit ↗";
+    els.handoffStudioBtn.disabled = state.running || state.handoffSending || active || state.toolV1Connected === false;
+  }
 
   if (active) pollHandoff();
   else stopHandoffPolling();
@@ -563,26 +668,35 @@ function pollHandoff(delay = 2000) {
   }, delay);
 }
 
-async function sendHandoff() {
+async function sendHandoff({ skipConfirm = false } = {}) {
   if (!state.job || state.running || state.handoffSending || state.toolV1Connected === false
       || (state.handoff && HANDOFF_ACTIVE.includes(String(state.handoff.status || "queued")))) return;
   const context = editorContext();
   const translated = state.cues.filter((cue) => (cue.trans || "").trim()).length;
-  if (!translated && !window.confirm(
+  if (!translated && (skipConfirm || !window.confirm(
     "Chưa có bản dịch tiếng Việt. Gửi tiếp sang Tool V1 để render và che phụ đề gốc?"
-  )) return;
+  ))) return;
   state.handoffSending = true;
   els.handoffBtn.disabled = true;
+  if (els.handoffStudioBtn) els.handoffStudioBtn.disabled = true;
   els.handoffBtn.textContent = "Đang gửi…";
   let sendAttempted = false;
   let responseStatus = null;
   try {
     if (!(await saveCues()) || !isCurrentEditor(context) || state.toolV1Connected === false) return;
     sendAttempted = true;
+    const blurRadius = Number((els.handoffBlur && els.handoffBlur.value) || 16);
+    const audioFilterMode = (els.audioFilterMode && els.audioFilterMode.value) || "auto";
+    const voiceId = (els.toolV1Voice && els.toolV1Voice.value) || null;
     const res = await fetch("/api/jobs/" + context.jobId + "/handoff", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ target_lang: els.translateTo.value || null, blur_radius: Number(els.handoffBlur.value || 16) }),
+      body: JSON.stringify({
+        target_lang: els.translateTo.value || null,
+        blur_radius: blurRadius,
+        audio_filter_mode: audioFilterMode,
+        voice_id: voiceId,
+      }),
     });
     const data = await res.json().catch(() => ({}));
     if (!isCurrentEditor(context)) return;
@@ -628,7 +742,55 @@ async function sendHandoff() {
       state.handoffSending = false;
       els.handoffBtn.disabled = state.running || state.toolV1Connected === false
         || Boolean(state.handoff && HANDOFF_ACTIVE.includes(state.handoff.status));
+      if (els.handoffStudioBtn) {
+        els.handoffStudioBtn.disabled = state.running || state.toolV1Connected === false
+          || Boolean(state.handoff && HANDOFF_ACTIVE.includes(state.handoff.status));
+      }
       if (!state.handoff) els.handoffBtn.textContent = "Blur che sub + xuất video";
+    }
+  }
+}
+
+async function sendToStudioEdit() {
+  if (!state.job || state.running || state.handoffSending || state.toolV1Connected === false
+      || (state.handoff && HANDOFF_ACTIVE.includes(String(state.handoff.status || "queued")))) return;
+  const context = editorContext();
+  state.handoffSending = true;
+  if (els.handoffStudioBtn) {
+    els.handoffStudioBtn.disabled = true;
+    els.handoffStudioBtn.textContent = "Đang gửi Studio…";
+  }
+  els.handoffBtn.disabled = true;
+  try {
+    if (!(await saveCues()) || !isCurrentEditor(context) || state.toolV1Connected === false) return;
+    const res = await fetch("/api/jobs/" + context.jobId + "/handoff/studio", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ target_lang: els.translateTo.value || null }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!isCurrentEditor(context)) return;
+    if (!res.ok) throw new Error(data.detail || "Tool V1 không phản hồi (" + res.status + ")");
+    renderHandoff(data.handoff);
+    showToast("Đã gửi vào Studio Tool V1 — sẵn sàng chỉnh sửa", "success");
+    const targetUrl = data.studio_url || buildStudioUrl(data.handoff);
+    if (targetUrl && /^https?:\/\//i.test(targetUrl)) {
+      window.open(targetUrl, "_blank", "noopener,noreferrer");
+    }
+  } catch (err) {
+    if (isCurrentEditor(context)) {
+      showToast(String(err.message || err).slice(0, 200), "error");
+    }
+  } finally {
+    if (isCurrentEditor(context)) {
+      state.handoffSending = false;
+      const locked = state.running || state.toolV1Connected === false
+        || Boolean(state.handoff && HANDOFF_ACTIVE.includes(state.handoff.status));
+      els.handoffBtn.disabled = locked;
+      if (els.handoffStudioBtn) {
+        els.handoffStudioBtn.disabled = locked;
+        els.handoffStudioBtn.textContent = "Gửi sang Studio Edit ↗";
+      }
     }
   }
 }
@@ -812,18 +974,29 @@ async function startJob() {
   setRunning(true);
   const runContext = editorContext();
   let startRejected = false;
-
-  fetch(`/api/jobs/${state.job.id}/start`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
+  let bodyJson;
+  try {
+    bodyJson = JSON.stringify({
       roi: state.rois.map((r) => [r.x, r.y, r.w, r.h]),
       sample_fps: parseFloat(els.fpsSelect.value),
       langs,
       min_conf: parseInt(els.confRange.value, 10) / 100,
       translate_to: translateTo,
-      dub: els.dubEnabled.checked,
-    }),
+      dub: false,
+    });
+  } catch (prepErr) {
+    setRunning(false);
+    els.resultCard.classList.toggle("hidden", !state.cues.length);
+    els.stageLabel.textContent = "Lỗi";
+    els.progressMsg.textContent = prepErr.message || "Không khởi tạo được yêu cầu";
+    showToast(els.progressMsg.textContent, "error");
+    return;
+  }
+
+  fetch(`/api/jobs/${state.job.id}/start`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: bodyJson,
   })
     .then(async (res) => {
       if (!isEditorSession(runContext)) return;
@@ -871,10 +1044,16 @@ function setRunning(running) {
   els.geminiModel.disabled = running;
   els.saveKeyBtn.disabled = running;
   els.checkGeminiBtn.disabled = running;
-  els.dubEnabled.disabled = running;
+  if (els.audioFilterMode) els.audioFilterMode.disabled = running;
+  if (els.toolV1Voice) els.toolV1Voice.disabled = running;
+  if (els.handoffBlur) els.handoffBlur.disabled = running;
   els.addCueBtn.disabled = running;
   els.handoffBtn.disabled = running || state.handoffSending || state.toolV1Connected === false
     || Boolean(state.handoff && HANDOFF_ACTIVE.includes(String(state.handoff.status)));
+  if (els.handoffStudioBtn) {
+    els.handoffStudioBtn.disabled = running || state.handoffSending || state.toolV1Connected === false
+      || Boolean(state.handoff && HANDOFF_ACTIVE.includes(String(state.handoff.status)));
+  }
   els.roiLayer.classList.toggle("running", running);
   updateUndoUI();
   if (running) {
@@ -1053,7 +1232,8 @@ async function onJobFinished(snapshot) {
         showToast(`Phụ đề gốc đã là ${label} nên không có bản dịch — chọn đích khác nếu muốn dịch`, "error");
       } else {
         showToast(
-          `Xong: ${state.cues.length} cue` + (translated ? ` · ${translated} bản dịch` : ""),
+          `Xong: ${state.cues.length} cue` + (translated ? ` · ${translated} bản dịch` : "")
+          + " — chỉnh sửa rồi bấm Bước 2 để blur & xuất video",
           "success"
         );
       }
@@ -1445,6 +1625,7 @@ async function saveCues() {
           text: cue.text,
           trans: cue.trans || "",
           region: Number.isInteger(cue.region) ? cue.region : null,
+          ...(Array.isArray(cue.box) && cue.box.length === 4 ? { box: cue.box } : {}),
         }));
       els.saveState.textContent = "Đang lưu…";
       try {
@@ -1636,6 +1817,18 @@ function splitTextAt(text, ratio) {
   return [raw.slice(0, cut).trim(), raw.slice(cut).trim()];
 }
 
+function unionNormBoxes(boxA, boxB) {
+  const valid = (b) => Array.isArray(b) && b.length === 4 && b.every((v) => Number.isFinite(Number(v)));
+  if (!valid(boxA)) return valid(boxB) ? boxB.map(Number) : undefined;
+  if (!valid(boxB)) return boxA.map(Number);
+  return [
+    Math.min(Number(boxA[0]), Number(boxB[0])),
+    Math.min(Number(boxA[1]), Number(boxB[1])),
+    Math.max(Number(boxA[2]), Number(boxB[2])),
+    Math.max(Number(boxA[3]), Number(boxB[3])),
+  ];
+}
+
 function splitCue(event) {
   const button = event.target.closest(".split-btn");
   if (!button || state.running) return;
@@ -1660,9 +1853,10 @@ function splitCue(event) {
   const ratio = left.length / (left.length + right.length);
   const mid = round3(Math.min(cue.end - 0.2, Math.max(cue.start + 0.2, cue.start + (cue.end - cue.start) * ratio)));
   const [transLeft, transRight] = splitTextAt(cue.trans || "", ratio);
+  const keptBox = Array.isArray(cue.box) && cue.box.length === 4 ? [...cue.box] : undefined;
   state.cues.splice(index, 1,
-    { ...cue, end: mid, text: left, trans: transLeft },
-    { start: mid, end: cue.end, text: right, trans: transRight, region: cue.region });
+    { ...cue, end: mid, text: left, trans: transLeft, ...(keptBox ? { box: [...keptBox] } : {}) },
+    { start: mid, end: cue.end, text: right, trans: transRight, region: cue.region, ...(keptBox ? { box: [...keptBox] } : {}) });
   markUntranslated(state.cues[index]);
   markUntranslated(state.cues[index + 1]);
   renderCues();
@@ -1685,11 +1879,13 @@ function mergeCue(event) {
   if (!cue || !next) return;
   snapshotCues("gộp dòng");
   const join = (a, b) => [String(a || "").trim(), String(b || "").trim()].filter(Boolean).join(" ");
+  const mergedBox = unionNormBoxes(cue.box, next.box);
   state.cues.splice(index, 2, {
     ...cue,
     end: next.end,
     text: join(cue.text, next.text),
     trans: join(cue.trans, next.trans),
+    ...(mergedBox ? { box: mergedBox } : {}),
   });
   markUntranslated(state.cues[index]);
   renderCues();
@@ -2147,7 +2343,8 @@ function bindEvents() {
   els.toolV1Url.addEventListener("keydown", (event) => {
     if (event.key === "Enter") saveToolV1Url();
   });
-  els.handoffBtn.addEventListener("click", sendHandoff);
+  els.handoffBtn.addEventListener("click", () => sendHandoff());
+  if (els.handoffStudioBtn) els.handoffStudioBtn.addEventListener("click", sendToStudioEdit);
   els.handoffCloseBtn.addEventListener("click", () => {
     if (state.handoff && HANDOFF_ACTIVE.includes(String(state.handoff.status || "queued"))) {
       els.handoffPanel.classList.add("hidden");
